@@ -28,6 +28,7 @@ from acp.schema import (
     ToolCallUpdate,
 )
 
+from ledger_ai.ocr import DEFAULT_ENGINE, get_engine
 from ledger_ai.textlayer import document_text
 
 IMAGE_TYPES = {
@@ -168,12 +169,13 @@ class OpenAIConversation:
         json_schema: dict | None = None,
         max_tokens: int = 32000,
         text_hint: bool = True,
+        ocr: str = DEFAULT_ENGINE,
         thinking: bool = True,
         timeout: float = 1800,
     ) -> None:
         self.document_hint = "The invoice is attached as image(s), one per page."
         self._images = document_images(path)
-        self._doc_text = document_text(path) if text_hint else None
+        self._doc_text = document_text(path, get_engine(ocr)) if text_hint else None
         if self._doc_text and self._doc_text.source == "pdf":
             self.document_hint += (
                 " The PDF's embedded text is included below; it is exact, so take "

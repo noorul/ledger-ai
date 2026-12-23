@@ -4,6 +4,7 @@ import sys
 
 from ledger_ai.backends import read_api_key
 from ledger_ai.extract import BackendConfig, ExtractionError, extract_invoice
+from ledger_ai.ocr import DEFAULT_ENGINE, ENGINES
 
 
 def add_backend_args(parser: argparse.ArgumentParser) -> None:
@@ -23,6 +24,12 @@ def add_backend_args(parser: argparse.ArgumentParser) -> None:
         "--max-tokens", type=int, default=env("LEDGER_AI_MAX_TOKENS", "32000"), help="per reply, reasoning included"
     )
     oai.add_argument("--no-text-hint", action="store_true", help="don't send PDF text / photo OCR alongside the images")
+    oai.add_argument(
+        "--ocr",
+        choices=sorted(ENGINES),
+        default=env("LEDGER_AI_OCR", DEFAULT_ENGINE),
+        help=f"OCR engine for photos (default: {DEFAULT_ENGINE})",
+    )
     oai.add_argument("--no-thinking", action="store_true", help="ask the model to answer without a reasoning phase")
     oai.add_argument(
         "--no-json-schema", action="store_true", help="don't ask the server to constrain output to the schema"
@@ -39,6 +46,7 @@ def config_from_args(args: argparse.Namespace) -> BackendConfig:
         json_schema_mode=not args.no_json_schema,
         max_tokens=args.max_tokens,
         text_hint=not args.no_text_hint,
+        ocr=args.ocr,
         thinking=not args.no_thinking,
     )
 

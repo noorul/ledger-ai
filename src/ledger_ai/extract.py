@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from ledger_ai.backends import SUPPORTED_SUFFIXES, AcpConversation, BackendError, Conversation, OpenAIConversation
 from ledger_ai.models import Invoice
+from ledger_ai.ocr import DEFAULT_ENGINE
 from ledger_ai.reconcile import Reconciliation, reconcile
 
 INSTRUCTIONS = """\
@@ -61,6 +62,7 @@ class BackendConfig:
     json_schema_mode: bool = True  # ask the server to constrain output to the schema
     max_tokens: int = 32000
     text_hint: bool = True  # openai backend: send PDF text / photo OCR alongside the images
+    ocr: str = DEFAULT_ENGINE  # openai backend: OCR engine for photos (see ledger_ai.ocr)
     thinking: bool = True  # openai backend: let the model reason before answering
 
 
@@ -91,6 +93,7 @@ async def _open(path: Path, config: BackendConfig) -> Conversation:
             json_schema=schema,
             max_tokens=config.max_tokens,
             text_hint=config.text_hint,
+            ocr=config.ocr,
             thinking=config.thinking,
         )
     raise ExtractionError(f"unknown backend: {config.name}")

@@ -194,7 +194,15 @@ def chat(content, finish_reason="stop", reasoning=None, usage=True):
 
 
 def with_text(monkeypatch, doc_text):
-    monkeypatch.setattr(backends, "document_text", lambda path: doc_text)
+    """Fake document text; returns the list of OCR engine names it was asked to use."""
+    engines = []
+
+    def document_text(path, engine):
+        engines.append(engine.name)
+        return doc_text
+
+    monkeypatch.setattr(backends, "document_text", document_text)
+    return engines
 
 
 def converse(conv, *messages):
@@ -235,9 +243,10 @@ def test_openai_first_message_carries_images_text_and_settings(monkeypatch, text
 
 
 def test_openai_ocr_hint(monkeypatch, png):
-    with_text(monkeypatch, DocumentText("TOTAL 28", "ocr"))
+    engines = with_text(monkeypatch, DocumentText("TOTAL 28", "ocr"))
     requests = fake_server(monkeypatch, chat("ok"))
-    conv = OpenAIConversation(png, "http://llm/v1", None, None)
+    conv = OpenAIConversation(png, "http://llm/v1", None, None, ocr="apple")
+    assert engines == ["apple"]
     assert "OCR" in conv.document_hint
     converse(conv, "extract")
     assert "OCR text (may contain errors)" in json.loads(requests[0].content)["messages"][0]["content"][2]["text"]

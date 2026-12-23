@@ -30,13 +30,15 @@ def test_flags_become_backend_config(monkeypatch, tmp_path):
     seen = fake_extract(monkeypatch, make_invoice())
     cli.main([
         "inv.pdf", "--backend", "openai", "--base-url", "http://x/v1", "--model", "m", "--api-key-file", str(key),
-        "--max-tokens", "100", "--no-text-hint", "--no-thinking", "--no-json-schema", "--acp-agent", "a",
+        "--max-tokens", "100", "--no-text-hint", "--ocr", "apple", "--no-thinking", "--no-json-schema",
+        "--acp-agent", "a",
     ])  # fmt: skip
     config = seen["config"]
     assert seen["path"] == "inv.pdf"
     assert (config.name, config.base_url, config.model, config.api_key) == ("openai", "http://x/v1", "m", "k")
     assert config.max_tokens == 100 and config.acp_agent == "a"
     assert not (config.text_hint or config.thinking or config.json_schema_mode)
+    assert config.ocr == "apple"
 
 
 def test_reconciling_invoice_summary(monkeypatch, capsys):

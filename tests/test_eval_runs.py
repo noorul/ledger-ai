@@ -264,7 +264,7 @@ def test_refresh(tmp_path, journal, capsys):
     ("config", "label"),
     [
         (BackendConfig(name="acp"), "acp"),
-        (BackendConfig(name="openai", model="org/model"), "openai-org_model+text"),
+        (BackendConfig(name="openai", model="org/model"), "openai-org_model+text-rapidocr"),
         (BackendConfig(name="openai", text_hint=False, thinking=False), "openai-default+nothink"),
     ],
 )

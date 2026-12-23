@@ -10,9 +10,11 @@ requires-python = ">=3.12"
 dependencies = [
     "agent-client-protocol>=1.1.0",
     "httpx>=0.29.0",
+    "onnxruntime>=1.32.0",
     "pillow>=13.0.0",
     "pydantic>=2.14.4",
     "pypdfium2>=5.16.0",
+    "rapidocr>=3.10.1",
 ]
 
 [build-system]

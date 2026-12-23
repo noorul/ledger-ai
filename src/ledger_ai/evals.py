@@ -387,7 +387,7 @@ async def run(
     scores = [s for s, _ in outcomes]
     label = config.name if config.name == "acp" else f"openai-{(config.model or 'default').replace('/', '_')}"
     if config.name == "openai" and config.text_hint:
-        label += "+text"
+        label += f"+text-{config.ocr}"
     if config.name == "openai" and not config.thinking:
         label += "+nothink"
     now = datetime.now()
