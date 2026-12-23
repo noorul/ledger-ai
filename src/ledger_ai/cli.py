@@ -21,7 +21,10 @@ def add_backend_args(parser: argparse.ArgumentParser) -> None:
         help="file containing the API key (or set LEDGER_AI_OPENAI_API_KEY)",
     )
     oai.add_argument(
-        "--max-tokens", type=int, default=env("LEDGER_AI_MAX_TOKENS", "32000"), help="per reply, reasoning included"
+        "--max-tokens",
+        type=int,
+        default=env("LEDGER_AI_MAX_TOKENS"),
+        help="per reply, reasoning included (default: 32000 with thinking, 8000 without)",
     )
     oai.add_argument("--no-text-hint", action="store_true", help="don't send PDF text / photo OCR alongside the images")
     oai.add_argument(

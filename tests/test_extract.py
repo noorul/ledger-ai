@@ -146,6 +146,14 @@ def test_open_openai_passes_settings(monkeypatch, png, schema_mode):
     assert (seen["json_schema"] is not None) is schema_mode
 
 
+@pytest.mark.parametrize(("thinking", "limit"), [(True, 32000), (False, 8000)])
+def test_default_token_limit_depends_on_thinking(monkeypatch, png, thinking, limit):
+    seen = {}
+    monkeypatch.setattr(extract, "OpenAIConversation", lambda *args, **kwargs: seen.update(kwargs))
+    asyncio.run(_open(png, BackendConfig(name="openai", base_url="http://x/v1", thinking=thinking)))
+    assert seen["max_tokens"] == limit
+
+
 def test_open_unknown_backend(png):
     with pytest.raises(ExtractionError, match="unknown backend"):
         asyncio.run(_open(png, BackendConfig(name="carrier-pigeon")))

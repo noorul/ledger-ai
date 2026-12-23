@@ -53,6 +53,12 @@ fenced block, and nothing else:
 {schema}"""
 
 # One fenced block, matched lazily so several blocks in a reply stay separate.
+# A full answer is at most a few thousand tokens; reasoning needs far more.
+# Without reasoning, a reply that runs past MAX_TOKENS_DIRECT is a runaway
+# repetition loop, and failing early leaves time for a retry or escalation.
+MAX_TOKENS_THINKING = 32000
+MAX_TOKENS_DIRECT = 8000
+
 JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.S)
 
 
@@ -76,7 +82,7 @@ class BackendConfig:
     model: str | None = None
     api_key: str | None = None
     json_schema_mode: bool = True  # ask the server to constrain output to the schema
-    max_tokens: int = 32000
+    max_tokens: int | None = None  # per reply; None = a default that depends on `thinking`
     text_hint: bool = True  # openai backend: send PDF text / photo OCR alongside the images
     ocr: str = DEFAULT_ENGINE  # openai backend: OCR engine for photos (see ledger_ai.ocr)
     thinking: bool = True  # openai backend: let the model reason before answering
@@ -107,7 +113,7 @@ async def _open(path: Path, config: BackendConfig) -> Conversation:
             config.model,
             config.api_key,
             json_schema=schema,
-            max_tokens=config.max_tokens,
+            max_tokens=config.max_tokens or (MAX_TOKENS_THINKING if config.thinking else MAX_TOKENS_DIRECT),
             text_hint=config.text_hint,
             ocr=config.ocr,
             thinking=config.thinking,
