@@ -1,0 +1,38 @@
+# Hooks run on `git commit` (install with `uv run pre-commit install`).
+# Run everything by hand with `uv run pre-commit run --all-files`.
+repos:
+  # Generic file hygiene, from the pre-commit project.
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: check-added-large-files
+        args: [--maxkb=500]
+
+  # Official ruff hooks. Keep rev in step with the ruff version in uv.lock.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  # Tools that need the project's dependencies run through uv.
+  - repo: local
+    hooks:
+      - id: mypy
+        name: mypy
+        entry: uv run mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+      # Eval cases, runs and receipts hold personal financial data.
+      - id: no-private-data
+        name: block personal financial data
+        entry: "evals/data and receipt files must not be committed"
+        language: fail
+        files: '^evals/data/|\.(jpe?g|png|heic|webp)$|^.*\.dat$'
