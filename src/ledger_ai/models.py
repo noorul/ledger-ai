@@ -66,5 +66,8 @@ class Invoice(BaseModel):
     fees: list[Charge] = Field(
         default_factory=list, description="Shipping, handling, service fees, tips, rounding adjustments"
     )
-    total: Amount = Field(description="Grand total / amount due as printed. " + AMOUNT_HINT)
+    total: Amount = Field(
+        description="Amount payable after the printed discounts and round-off (not the MRP or gross total). "
+        + AMOUNT_HINT
+    )
     notes: str | None = Field(None, description="Anything ambiguous or unreadable on the invoice")

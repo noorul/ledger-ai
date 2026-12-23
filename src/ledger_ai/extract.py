@@ -31,6 +31,22 @@ as separate lines below the items in `discounts`; a discount netted into a \
 line's amount stays in that line. Use `notes` for anything you could not read \
 or had to interpret.
 
+Conventions:
+- `total` is what the invoice asks the customer to pay: the amount after the \
+discounts and round-off printed on it (labels such as Net Amount, Amount \
+Payable, Bill Amount, Grand Total). When an invoice prints a gross or MRP \
+total and a discount, `total` is the amount after the discount and the \
+discount goes in `discounts`.
+- How the bill was paid is not part of the invoice: ignore card, UPI, cash and \
+wallet amounts, loyalty points redeemed, and "you saved" figures.
+- Delivery, handling, packaging, platform and convenience charges go in \
+`fees`, not `line_items`, even when they are printed as rows in the item table.
+- One document can hold several invoices for the same order, for example \
+separate tax invoices from different sellers on different pages. Extract the \
+items, fees and discounts of all of them, set `total` to the sum of their \
+totals (the one place where you add amounts yourself), leave `subtotal` empty \
+and say so in `notes`.
+
 Reply with a single JSON object matching this JSON Schema, inside one ```json \
 fenced block, and nothing else:
 
