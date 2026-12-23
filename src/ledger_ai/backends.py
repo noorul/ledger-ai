@@ -254,6 +254,41 @@ class OpenAIConversation:
         await self._http.aclose()
 
 
+async def complete_json(
+    base_url: str,
+    model: str | None,
+    api_key: str | None,
+    prompt: str,
+    schema: dict,
+    max_tokens: int = 4000,
+    thinking: bool = False,
+    http_timeout: float = 600,
+) -> str:
+    """One text-only chat request whose reply is constrained to `schema`; returns the reply text."""
+    body: dict[str, Any] = {
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "reply", "schema": schema}},
+    }
+    if model:
+        body["model"] = model
+    if not thinking:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    async with httpx.AsyncClient(base_url=base_url.rstrip("/"), headers=headers, timeout=http_timeout) as http:
+        try:
+            r = await http.post("/chat/completions", json=body)
+        except httpx.HTTPError as e:
+            raise BackendError(f"request to {base_url} failed: {e!r}") from e
+    if r.status_code != 200:
+        raise BackendError(f"{base_url} returned {r.status_code}: {r.text[:500]}")
+    try:
+        return r.json()["choices"][0]["message"].get("content") or ""
+    except (ValueError, KeyError, IndexError, TypeError) as e:
+        raise BackendError(f"unexpected response from {base_url}: {r.text[:500]}") from e
+
+
 def read_api_key(api_key: str | None, api_key_file: str | None) -> str | None:
     if api_key:
         return api_key

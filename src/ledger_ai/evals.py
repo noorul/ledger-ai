@@ -32,10 +32,13 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from ledger_ai.cli import add_backend_args, config_from_args
+from ledger_ai.classify import MODEL_GUESS
+from ledger_ai.cli import add_backend_args, classify_with_backend, config_from_args
+from ledger_ai.entry import UNCATEGORIZED, History, draft_entry
 from ledger_ai.extract import BackendConfig, extract_invoice_async
 from ledger_ai.journal import Transaction, read_journal
 from ledger_ai.models import Invoice, to_decimal
+from ledger_ai.reconcile import Reconciliation
 
 DEFAULT_DATA_DIR = os.environ.get("LEDGER_AI_EVAL_DIR", "evals/data")
 CENT = Decimal("0.01")
@@ -106,6 +109,12 @@ class CaseScore:
     items_fn: int = 0
     reconciled: bool = False
     date_ok: bool = False  # extracted invoice date is plausible for the journal entry
+    # Accounts of the drafted entry vs the journal, per item whose amount matched:
+    acct_history_ok: int = 0  # chosen from history, and right
+    acct_history_wrong: int = 0
+    acct_model_ok: int = 0  # chosen by the model (--classify), and right
+    acct_model_wrong: int = 0
+    acct_uncategorized: int = 0
     seconds: float = 0.0
     error: str | None = None
     detail: str = ""
@@ -158,6 +167,50 @@ def score_case(case: dict, invoice: Invoice, reconciled: bool, seconds: float) -
     )
 
 
+ACCOUNT_FIELDS = ("acct_history_ok", "acct_history_wrong", "acct_model_ok", "acct_model_wrong", "acct_uncategorized")
+
+
+def short(account: str | None) -> str:
+    return (account or "?").rsplit(":", 1)[-1]
+
+
+async def score_accounts(
+    case: dict, invoice: Invoice, rec: Reconciliation, history: History, config: BackendConfig, use_model: bool
+) -> tuple[dict[str, int], list[str]]:
+    """Draft the entry as it would have been drafted then, and compare its accounts with the journal's.
+
+    The history stops before the case's journal entry, so the entry can't be
+    matched against itself (data leakage). Items are paired with the journal's
+    postings by amount; items whose amount was misread aren't scored here.
+    """
+    known = history.before(date.fromisoformat(case["date"]))
+    if invoice.invoice_date is None:
+        invoice = invoice.model_copy(update={"invoice_date": case["date"]})
+    draft = draft_entry(invoice, rec, known, "Liabilities:Unknown")
+    if use_model:
+        await classify_with_backend(draft, known, config)
+    gold = [(Decimal(i["amount"]), i.get("account")) for i in case["expected"]["items"]]
+    counts = dict.fromkeys(ACCOUNT_FIELDS, 0)
+    wrong = []
+    for posting in draft.postings:
+        amount = posting.amount
+        if not posting.item or amount is None:
+            continue
+        hit = next((g for g in gold if abs(g[0] - amount) <= CENT), None)
+        if hit is None:
+            continue
+        gold.remove(hit)
+        if posting.account == UNCATEGORIZED:
+            counts["acct_uncategorized"] += 1
+            continue
+        source = "model" if posting.reason == MODEL_GUESS else "history"
+        right = posting.account == hit[1]
+        counts[f"acct_{source}_{'ok' if right else 'wrong'}"] += 1
+        if not right:
+            wrong.append(f"{posting.note[:28]} {short(posting.account)} (journal {short(hit[1])}, {source})")
+    return counts, wrong
+
+
 def summarize(scores: list[CaseScore]) -> dict:
     n = len(scores)
     tp = sum(s.items_tp for s in scores)
@@ -172,6 +225,7 @@ def summarize(scores: list[CaseScore]) -> dict:
         "total_ok": sum(s.total_ok for s in scores),
         "reconciled": sum(s.reconciled for s in scores),
         "date_ok": sum(s.date_ok for s in scores),
+        **{key: sum(getattr(s, key) for s in scores) for key in ACCOUNT_FIELDS},
         "item_precision": round(precision, 3),
         "item_recall": round(recall, 3),
         "item_f1": round(2 * precision * recall / (precision + recall), 3) if precision + recall else 0.0,
@@ -380,6 +434,8 @@ async def run(
     concurrency: int,
     only: str | None,
     split: str | None = None,
+    journal: Path | None = None,
+    use_model: bool = False,
 ) -> Path:
     cases = [
         c
@@ -391,6 +447,7 @@ async def run(
     if not cases:
         sys.exit(f"no cases with status {sorted(statuses)} and split {split or 'any'} in {cases_path}")
     sem = asyncio.Semaphore(concurrency)
+    history = await asyncio.to_thread(History.load, journal) if journal else None
 
     done = 0
 
@@ -419,6 +476,18 @@ async def run(
                 )
                 progress(score, None)
                 return score, None
+            if history is not None:
+                try:
+                    counts, wrong = await score_accounts(
+                        case, result.invoice, result.reconciliation, history, config, use_model
+                    )
+                except ValueError as e:  # no entry could be drafted
+                    wrong = [f"no entry drafted ({e})"]
+                else:
+                    for key, value in counts.items():
+                        setattr(score, key, value)
+                if wrong:
+                    score.detail = "; ".join(filter(None, [score.detail, "accounts " + ", ".join(wrong)]))
             progress(score, result.usage)
             return score, {**result.invoice.model_dump(), "_attempts": result.attempts, "_usage": result.usage}
 
@@ -429,6 +498,8 @@ async def run(
         label += f"+text-{config.ocr}"
     if config.name == "openai" and not config.thinking:
         label += "+nothink"
+    if use_model:
+        label += "+classify"
     now = datetime.now()
     out = runs_dir / f"{now:%Y%m%d-%H%M%S}-{label}{'-' + split if split else ''}.json"
     report = {
@@ -469,6 +540,13 @@ def print_run(label: str, scores: list[CaseScore]) -> None:
         f"items P {sm['item_precision']:.2f} R {sm['item_recall']:.2f} F1 {sm['item_f1']:.2f}   "
         f"self-reconciled {sm['reconciled']}/{n}   median {sm['median_seconds']}s"
     )
+    hist = sm["acct_history_ok"] + sm["acct_history_wrong"]
+    model = sm["acct_model_ok"] + sm["acct_model_wrong"]
+    if hist + model + sm["acct_uncategorized"]:
+        print(
+            f"  accounts   from history {sm['acct_history_ok']}/{hist} right   "
+            f"by model {sm['acct_model_ok']}/{model} right   uncategorized {sm['acct_uncategorized']}"
+        )
 
 
 def compare(paths: list[Path]) -> None:
@@ -521,6 +599,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--include-proposed", action="store_true", help="also score unreviewed proposals")
     r.add_argument("--only", help="regex on case id")
     r.add_argument("--split", choices=["dev", "test"], help="score only this split (default: all cases)")
+    r.add_argument(
+        "--accounts", action="store_true", help="also draft entries and score their accounts (needs --journal)"
+    )
+    r.add_argument("--classify", action="store_true", help="with --accounts, let the model categorise new items")
     r.add_argument("-j", "--concurrency", type=int, default=3)
     add_backend_args(r)
 
@@ -528,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("runs", nargs="+", type=Path)
 
     args = parser.parse_args(argv)
+    if args.command == "run" and args.classify and not (args.accounts and args.backend == "openai"):
+        parser.error("--classify needs --accounts and the openai backend")
     data = Path(args.data_dir)
     cases_path = data / "cases.jsonl"
 
@@ -544,7 +628,17 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "run":
         statuses = {"confirmed", "proposed"} if args.include_proposed else {"confirmed"}
         asyncio.run(
-            run(config_from_args(args), cases_path, data / "runs", statuses, args.concurrency, args.only, args.split)
+            run(
+                config_from_args(args),
+                cases_path,
+                data / "runs",
+                statuses,
+                args.concurrency,
+                args.only,
+                args.split,
+                journal() if args.accounts else None,
+                args.classify,
+            )
         )
     elif args.command == "compare":  # pragma: no branch (argparse only accepts the commands above)
         compare(args.runs)

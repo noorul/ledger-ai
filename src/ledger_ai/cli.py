@@ -1,10 +1,17 @@
 import argparse
+import asyncio
+import json
 import os
 import sys
+from pathlib import Path
 
-from ledger_ai.backends import read_api_key
+from ledger_ai.backends import BackendError, complete_json, read_api_key
+from ledger_ai.classify import MODEL_GUESS, classify
+from ledger_ai.entry import Draft, History, draft_entry, validate
 from ledger_ai.extract import BackendConfig, ExtractionError, extract_invoice
+from ledger_ai.models import Invoice
 from ledger_ai.ocr import DEFAULT_ENGINE, ENGINES
+from ledger_ai.reconcile import Reconciliation
 
 
 def add_backend_args(parser: argparse.ArgumentParser) -> None:
@@ -58,8 +65,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger-ai", description="Parse an invoice and check that it reconciles.")
     parser.add_argument("invoice", help="path to a PDF or image (png/jpg/webp/gif)")
     parser.add_argument("--json", action="store_true", help="print only the extracted invoice as JSON")
+    entry = parser.add_argument_group("ledger entry (a draft; nothing is written to the journal)")
+    entry.add_argument("--entry", action="store_true", help="also draft a ledger entry from the journal's history")
+    entry.add_argument("--journal", default=os.environ.get("LEDGER_AI_JOURNAL"), help="journal to learn accounts from")
+    entry.add_argument("--payment-account", help="account the bill was paid from (default: suggested from history)")
+    entry.add_argument("--entry-json", action="store_true", help="print the draft as JSON for ledger-add's insert.py")
+    entry.add_argument(
+        "--classify",
+        action="store_true",
+        help="ask the model to categorise items the history leaves uncategorised (openai backend)",
+    )
     add_backend_args(parser)
     args = parser.parse_args(argv)
+    if (args.entry or args.entry_json) and not args.journal:
+        parser.error("--entry needs the journal: pass --journal or set LEDGER_AI_JOURNAL")
+    if args.classify and args.backend != "openai":
+        parser.error("--classify needs the openai backend")
     config = config_from_args(args)
 
     try:
@@ -72,6 +93,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     inv, rec = result.invoice, result.reconciliation
+    if args.entry_json:
+        return print_entry(args, config, inv, rec, as_json=True)
     if args.json:
         print(inv.model_dump_json(indent=2))
         return 0 if rec.ok else 1
@@ -93,11 +116,59 @@ def main(argv: list[str] | None = None) -> int:
 
     if rec.ok:
         print(f"\nOK: reconciles ({result.attempts} attempt(s))")
-        return 0
-    print(f"\nMISMATCH after {result.attempts} attempt(s):")
-    for p in rec.problems:
-        print(f"  - {p}")
-    return 1
+    else:
+        print(f"\nMISMATCH after {result.attempts} attempt(s):")
+        for p in rec.problems:
+            print(f"  - {p}")
+    status = 0 if rec.ok else 1
+    if args.entry:
+        status = max(status, print_entry(args, config, inv, rec))
+    return status
+
+
+async def classify_with_backend(draft: Draft, history: History, config: BackendConfig) -> list[str]:
+    async def ask(prompt: str, schema: dict) -> str:
+        assert config.base_url  # checked when the backend was used for extraction
+        return await complete_json(
+            config.base_url, config.model, config.api_key, prompt, schema, thinking=config.thinking
+        )
+
+    try:
+        return await classify(draft, history, ask, today=draft.date)
+    except BackendError as e:
+        return [f"categorising with the model failed ({e}); items left uncategorised"]
+
+
+def print_entry(
+    args: argparse.Namespace, config: BackendConfig, inv: Invoice, rec: Reconciliation, as_json: bool = False
+) -> int:
+    journal = Path(args.journal).expanduser()
+    history = History.load(journal)
+    try:
+        draft = draft_entry(inv, rec, history, args.payment_account)
+    except ValueError as e:
+        print(f"error: cannot draft an entry: {e}", file=sys.stderr)
+        return 2
+    if args.classify:
+        draft.warnings += asyncio.run(classify_with_backend(draft, history, config))
+    if as_json:
+        print(json.dumps([draft.to_insert_json()], indent=2, ensure_ascii=False))
+        return 0 if rec.ok else 1
+    problems = validate(draft, journal)
+    print("\nDraft ledger entry (not written to the journal):\n")
+    print(draft.render())
+    print()
+    if draft.payment_suggested:
+        print(f"- payment account suggested from past {draft.payee} entries: confirm, or pass --payment-account")
+    guesses = [p for p in draft.postings if p.reason == MODEL_GUESS]
+    if guesses:
+        print(f"- {len(guesses)} item(s) categorised by the model, marked '{MODEL_GUESS}': check them")
+    if draft.uncategorized:
+        print(f"- {len(draft.uncategorized)} item(s) in {draft.uncategorized[0].account}: categorise them by hand")
+    for warning in draft.warnings:
+        print(f"- warning: {warning}")
+    print("- ledger --pedantic: " + ("OK" if not problems else "\n    ".join(["FAILED", *problems])))
+    return 0 if rec.ok and not problems else 1
 
 
 if __name__ == "__main__":

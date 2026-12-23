@@ -377,8 +377,8 @@ def recorded(monkeypatch):
     async def fake_propose(files, config, journal, cases_path, concurrency, split):
         calls["propose"] = (files, config.name, journal, cases_path, concurrency, split)
 
-    async def fake_run(config, cases_path, runs_dir, statuses, concurrency, only, split):
-        calls["run"] = (config.name, cases_path, runs_dir, statuses, concurrency, only, split)
+    async def fake_run(config, cases_path, runs_dir, statuses, concurrency, only, split, journal, use_model):
+        calls["run"] = (config.name, cases_path, runs_dir, statuses, concurrency, only, split, journal, use_model)
 
     monkeypatch.setattr(evals, "propose", fake_propose)
     monkeypatch.setattr(evals, "run", fake_run)
@@ -414,9 +414,13 @@ def test_cli_dispatch(recorded, tmp_path):
     assert recorded["refresh"] == (tmp_path / "j.dat", cases_path)
 
     evals.main([*common, "run", "--only", "x"])
-    assert recorded["run"][3:] == ({"confirmed"}, 3, "x", None)
+    assert recorded["run"][3:] == ({"confirmed"}, 3, "x", None, None, False)
+    evals.main([*common, "run", "--accounts", "--classify", "--backend", "openai"])
+    assert recorded["run"][-2:] == (tmp_path / "j.dat", True)
+    with pytest.raises(SystemExit):
+        evals.main([*common, "run", "--classify", "--backend", "openai"])  # --classify needs --accounts
     evals.main([*common, "run", "--split", "test"])
-    assert recorded["run"][-1] == "test"
+    assert recorded["run"][6] == "test"  # the split
     evals.main([*common, "run", "--include-proposed"])
     assert recorded["run"][2:4] == (tmp_path / "data" / "runs", {"confirmed", "proposed"})
 
@@ -441,3 +445,101 @@ def test_one_bad_case_does_not_abort_the_run(monkeypatch, tmp_path):
     out = asyncio.run(evals.run(BackendConfig(), cases_path, tmp_path / "runs", {"confirmed"}, 1, None))
     results = {c["id"]: c for c in json.loads(out.read_text())["cases"]}
     assert results["good"]["exact"] and not results["bad"]["ok"]
+
+
+# --- account accuracy -------------------------------------------------------------------------
+
+ACCOUNT_JOURNAL = """\
+2026/10/01 * ACME STORES
+    Expenses:Food:Widget                   INR 20.00  ;; Widget x2
+    Liabilities:Card
+
+2026/11/02 * ACME STORES
+    Expenses:Food:Gadget                    INR 5.50  ;; Gadget
+    Liabilities:Card
+"""
+
+
+def account_case(date, **overrides):
+    items = [
+        {"amount": "20.00", "account": "Expenses:Food:Widget", "note": "Widget"},
+        {"amount": "5.50", "account": "Expenses:Food:Gadget", "note": "Gadget"},
+        {"amount": "9.99", "account": "Expenses:Food:Other", "note": "not read by the model"},
+    ]
+    return case(id=f"c-{date}", file="good.pdf", date=date, expected={"total": "28.84", "items": items}, **overrides)
+
+
+def run_with_accounts(monkeypatch, tmp_path, cases, use_model=False, invoice=None):
+    fake_extract(monkeypatch, {"good.pdf": invoice or make_invoice()})
+    journal = tmp_path / "accounts.dat"
+    journal.write_text(ACCOUNT_JOURNAL)
+    cases_path = tmp_path / "cases.jsonl"
+    save_cases(cases_path, cases)
+    config = BackendConfig(name="openai", base_url="http://x/v1")
+    out = asyncio.run(
+        evals.run(config, cases_path, tmp_path / "runs", {"confirmed"}, 1, None, None, journal, use_model)
+    )
+    return json.loads(out.read_text())
+
+
+def test_accounts_are_scored_without_leakage(monkeypatch, tmp_path, capsys):
+    saved = run_with_accounts(monkeypatch, tmp_path, [account_case("2026-11-02")])
+    [scored] = saved["cases"]
+    # Widget is known from October. Gadget's only history is the entry being scored (2026-11-02),
+    # which the eval must not see, so it stays uncategorised.
+    assert (scored["acct_history_ok"], scored["acct_uncategorized"], scored["acct_history_wrong"]) == (1, 1, 0)
+    assert "from history 1/1 right   by model 0/0 right   uncategorized 1" in capsys.readouterr().out
+
+
+def test_wrong_history_accounts_are_reported(monkeypatch, tmp_path):
+    case_ = account_case("2026-11-03")
+    case_["expected"]["items"][0]["account"] = "Expenses:Food:Toys"  # the journal disagrees this time
+    [scored] = run_with_accounts(monkeypatch, tmp_path, [case_])["cases"]
+    assert scored["acct_history_ok"] == 1 and scored["acct_history_wrong"] == 1  # Gadget right, Widget wrong
+    assert "accounts Widget x2 Widget (journal Toys, history)" in scored["detail"]
+
+
+def test_model_guesses_are_scored_separately(monkeypatch, tmp_path):
+    async def fake_classify(draft, history, config):
+        for p in draft.uncategorized:
+            p.account, p.reason = "Expenses:Food:Gadget", evals.MODEL_GUESS
+        return []
+
+    monkeypatch.setattr(evals, "classify_with_backend", fake_classify)
+    saved = run_with_accounts(monkeypatch, tmp_path, [account_case("2026-11-02")], use_model=True)
+    [scored] = saved["cases"]
+    assert (scored["acct_history_ok"], scored["acct_model_ok"], scored["acct_uncategorized"]) == (1, 1, 0)
+    assert saved["backend"].endswith("+classify")
+
+
+def test_model_guess_can_be_wrong(monkeypatch, tmp_path):
+    async def fake_classify(draft, history, config):
+        for p in draft.uncategorized:
+            p.account, p.reason = "Expenses:Food:Toys", evals.MODEL_GUESS
+        return []
+
+    monkeypatch.setattr(evals, "classify_with_backend", fake_classify)
+    [scored] = run_with_accounts(monkeypatch, tmp_path, [account_case("2026-11-02")], use_model=True)["cases"]
+    assert scored["acct_model_wrong"] == 1 and "(journal Gadget, model)" in scored["detail"]
+
+
+def test_missing_invoice_date_uses_the_journal_date(monkeypatch, tmp_path):
+    [scored] = run_with_accounts(
+        monkeypatch, tmp_path, [account_case("2026-11-03")], invoice=make_invoice(invoice_date=None)
+    )["cases"]
+    assert scored["acct_history_ok"] == 2
+
+
+def test_no_entry_drafted(monkeypatch, tmp_path):
+    def broken(*args, **kwargs):
+        raise ValueError("bad invoice")
+
+    monkeypatch.setattr(evals, "draft_entry", broken)
+    [scored] = run_with_accounts(monkeypatch, tmp_path, [account_case("2026-11-03")])["cases"]
+    assert "no entry drafted (bad invoice)" in scored["detail"]
+
+
+def test_misread_items_are_not_scored_for_accounts(monkeypatch, tmp_path):
+    misread = make_invoice(line_items=[*make_invoice().line_items, LineItem(description="Widget", amount="1.23")])
+    [scored] = run_with_accounts(monkeypatch, tmp_path, [account_case("2026-11-03")], invoice=misread)["cases"]
+    assert scored["acct_history_ok"] == 2 and scored["acct_history_wrong"] == 0  # 1.23 matches no journal posting
