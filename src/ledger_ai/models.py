@@ -2,13 +2,18 @@
 
 Money is carried as decimal strings ("1234.50") rather than floats so that
 reconciliation can use exact Decimal arithmetic.
+
+Dates are copied as printed (`date_printed`) and converted in code: copying is
+easy for a model, while converting "30/10/26" to ISO is where models without a
+reasoning phase give up and return null.
 """
 
+import datetime as dt
 import re
 from decimal import Decimal
-from typing import Annotated
+from typing import Annotated, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 AMOUNT_HINT = (
     "Plain decimal string with a '.' separator and no currency symbol or "
@@ -35,6 +40,46 @@ def to_decimal(value: str | None) -> Decimal:
     return Decimal(value.replace(",", ""))
 
 
+MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+# Years must be exactly 2 or 4 digits: OCR noise like "30/10/2A" must not become 2002.
+_NUMERIC_DATE = re.compile(r"(?<!\d)(\d{4}|\d{1,2})[/.-](\d{1,2})[/.-](\d{4}|\d{2})(?![\dA-Za-z])")
+_DAY_MONTH_NAME = re.compile(r"(\d{1,2})(?:st|nd|rd|th)?[\s,/.-]*([a-z]{3})[a-z]*\.?[\s,/.-]*(\d{2,4})")
+_MONTH_NAME_DAY = re.compile(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{2,4})")
+
+
+def _make_date(year: int, month: int, day: int) -> dt.date | None:
+    if year < 100:
+        year += 2000
+    try:
+        return dt.date(year, month, day)
+    except ValueError:
+        return None
+
+
+def parse_printed_date(text: str | None) -> dt.date | None:
+    """Read a date as printed on an Indian receipt: day first, 2- or 4-digit year.
+
+    Handles 30/10/26, 30-10-2026, 30.10.2026, 2026-10-30, 30 Oct 2026,
+    30-Oct-26 and Oct 30, 2026. Month-first (10/30/2026) is used only when
+    day-first is impossible. Returns None when no date can be read.
+    """
+    if not text:
+        return None
+    text = text.lower()
+    if m := _NUMERIC_DATE.search(text):
+        a, b, c = (int(g) for g in m.groups())
+        if len(m.group(1)) == 4:  # ISO: year first
+            return _make_date(a, b, c)
+        return _make_date(c, b, a) or _make_date(c, a, b)
+    for pattern, order in ((_DAY_MONTH_NAME, "dmy"), (_MONTH_NAME_DAY, "mdy")):
+        if m := pattern.search(text):
+            parts = dict(zip(order, m.groups(), strict=True))
+            month = MONTHS.get(parts["m"])
+            if month:
+                return _make_date(int(parts["y"]), month, int(parts["d"]))
+    return None
+
+
 class LineItem(BaseModel):
     description: str
     quantity: Amount | None = Field(None, description="Quantity as printed; null if not shown. " + AMOUNT_HINT)
@@ -51,8 +96,16 @@ class Charge(BaseModel):
 
 class Invoice(BaseModel):
     vendor: str = Field(description="Seller / merchant name")
-    invoice_number: str | None = None
-    invoice_date: str | None = Field(None, description="ISO 8601 date (YYYY-MM-DD)")
+    # Required but nullable: a schema-constrained server writes required fields
+    # first and lets the model skip optional ones, and models skip these header
+    # fields when they come after the item list. null is still allowed.
+    invoice_number: str | None = Field(description="Invoice/bill number as printed; null if none")
+    date_printed: str | None = Field(
+        description="Invoice/bill date copied exactly as printed, e.g. '30/10/26' or '25-Oct-2026'; null if none"
+    )
+    invoice_date: str | None = Field(
+        None, description="Leave null: filled in from date_printed. ISO 8601 (YYYY-MM-DD) if you set it."
+    )
     due_date: str | None = Field(None, description="ISO 8601 date (YYYY-MM-DD)")
     currency: str = Field(description="ISO 4217 code, e.g. 'USD', 'INR', 'EUR'")
     line_items: list[LineItem]
@@ -71,3 +124,10 @@ class Invoice(BaseModel):
         + AMOUNT_HINT
     )
     notes: str | None = Field(None, description="Anything ambiguous or unreadable on the invoice")
+
+    @model_validator(mode="after")
+    def _normalise_date(self) -> Self:
+        """Derive invoice_date from the printed date (or tidy the model's own value) as ISO 8601."""
+        parsed = parse_printed_date(self.date_printed) or parse_printed_date(self.invoice_date)
+        self.invoice_date = parsed.isoformat() if parsed else None
+        return self

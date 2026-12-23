@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from ledger_ai.evals import expected_from_postings, match_amounts, score_case
+from ledger_ai.evals import date_matches, expected_from_postings, match_amounts, score_case
 from ledger_ai.journal import read_journal
 from ledger_ai.models import Invoice, LineItem
 
@@ -55,15 +55,39 @@ def test_match_amounts_is_a_multiset_match():
 def test_score_case():
     case = {
         "id": "x",
+        "date": "2026-10-23",
         "expected": {
             "total": "246.00",
             "items": [{"amount": "180.10", "note": "Egg"}, {"amount": "66.00", "note": "Milk"}],
         },
     }
-    inv = Invoice(vendor="L", currency="INR", total="246.00", line_items=[LineItem(description="Egg", amount="180.10")])
+    inv = Invoice(
+        vendor="L",
+        invoice_number=None,
+        date_printed=None,
+        currency="INR",
+        total="246.00",
+        line_items=[LineItem(description="Egg", amount="180.10")],
+    )
     s = score_case(case, inv, reconciled=True, seconds=1.0)
     assert s.total_ok and s.items_tp == 1 and s.items_fn == 1 and not s.exact
     assert "missing items 66.00 (Milk)" in s.detail
+    assert not s.date_ok and "date missing (journal 2026-10-23)" in s.detail
+
+
+@pytest.mark.parametrize(
+    ("invoice_date", "ok"),
+    [
+        ("2026-10-23", True),  # same day
+        ("2026-10-13", True),  # 10 days before: posted later (credit bill, statement)
+        ("2026-10-24", True),  # a day after: time zones, late-night bills
+        ("2026-10-12", False),  # too early
+        ("2026-10-25", False),  # after the entry
+        (None, False),
+    ],
+)
+def test_date_must_be_near_the_journal_entry(invoice_date, ok):
+    assert date_matches(invoice_date, "2026-10-23") is ok
 
 
 def test_include_of_posting_without_amount_is_reported(tmp_path):

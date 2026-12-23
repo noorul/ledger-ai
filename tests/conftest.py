@@ -25,6 +25,8 @@ def make_invoice(**overrides) -> Invoice:
     """A small invoice that reconciles: 25.50 - 2.50 + 1.84 + 4.00 = 28.84."""
     fields = dict(
         vendor="Acme Stores",
+        invoice_number=None,
+        date_printed=None,
         invoice_date="2026-10-21",
         currency="INR",
         line_items=[

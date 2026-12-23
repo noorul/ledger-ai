@@ -132,6 +132,7 @@ def case(**overrides):
         "id": "c1",
         "file": "c1.pdf",
         "status": "confirmed",
+        "date": "2026-10-22",  # journal entry date; make_invoice() is dated the day before
         "expected": {
             "total": "28.84",
             "items": [{"amount": "20.00", "note": "Widget"}, {"amount": "5.50", "note": "Gadget"}],
@@ -227,8 +228,22 @@ def test_propose(monkeypatch, tmp_path, journal, capsys):
     cases = {c["id"]: c for c in load_cases(cases_path)}
     assert set(cases) == {"known", "acme", "pharmacy"}
     assert cases["acme"]["include"] == [0, 1, 2] and cases["acme"]["score_items"] is True
+    assert cases["acme"]["split"] == "test"  # new proposals are held out by default
     assert cases["acme"]["expected"]["total"] == "29.50"
-    assert cases["pharmacy"]["score_items"] is False  # unparseable invoice date fell back to the file date
+    assert cases["pharmacy"]["score_items"] is False  # matched on total only
+
+
+def test_propose_looks_back_from_the_file_date(monkeypatch, tmp_path, journal):
+    # No invoice date, and the file was saved three weeks after the bill: the entry
+    # (2026-10-22) is before the file date, so the search must look back.
+    receipt = tmp_path / "late-download.pdf"
+    receipt.write_text("x")
+    os.utime(receipt, (1_793_836_800, 1_793_836_800))  # 2026-11-04
+    fake_extract(monkeypatch, {"late-download.pdf": make_invoice(invoice_date=None)})
+    cases_path = tmp_path / "cases.jsonl"
+    asyncio.run(propose([receipt], BackendConfig(), journal, cases_path, concurrency=1))
+    [proposed] = load_cases(cases_path)
+    assert proposed["payee"] == "ACME STORES"
 
 
 def test_refresh(tmp_path, journal, capsys):
@@ -313,6 +328,20 @@ def test_run_filters_by_id(monkeypatch, tmp_path):
     assert [c["id"] for c in json.loads(out.read_text())["cases"]] == ["good-1"]
 
 
+def test_run_scores_one_split(monkeypatch, tmp_path):
+    fake_extract(monkeypatch, {"good.pdf": make_invoice()})
+    cases_path = tmp_path / "cases.jsonl"
+    save_cases(
+        cases_path,
+        [case(id="tuned", file="good.pdf"), case(id="held-out", file="good.pdf", split="test")],  # no split = dev
+    )
+    for split, expected in (("dev", ["tuned"]), ("test", ["held-out"])):
+        out = asyncio.run(evals.run(BackendConfig(), cases_path, tmp_path / "runs", {"confirmed"}, 1, None, split))
+        saved = json.loads(out.read_text())
+        assert [c["id"] for c in saved["cases"]] == expected
+        assert saved["split"] == split and out.name.endswith(f"-acp-{split}.json")
+
+
 def test_run_without_cases(tmp_path):
     with pytest.raises(SystemExit, match="no cases with status"):
         asyncio.run(evals.run(BackendConfig(), tmp_path / "none.jsonl", tmp_path, {"confirmed"}, 1, None))
@@ -345,11 +374,11 @@ def test_compare(tmp_path, capsys):
 def recorded(monkeypatch):
     calls = {}
 
-    async def fake_propose(files, config, journal, cases_path, concurrency):
-        calls["propose"] = (files, config.name, journal, cases_path, concurrency)
+    async def fake_propose(files, config, journal, cases_path, concurrency, split):
+        calls["propose"] = (files, config.name, journal, cases_path, concurrency, split)
 
-    async def fake_run(config, cases_path, runs_dir, statuses, concurrency, only):
-        calls["run"] = (config.name, cases_path, runs_dir, statuses, concurrency, only)
+    async def fake_run(config, cases_path, runs_dir, statuses, concurrency, only, split):
+        calls["run"] = (config.name, cases_path, runs_dir, statuses, concurrency, only, split)
 
     monkeypatch.setattr(evals, "propose", fake_propose)
     monkeypatch.setattr(evals, "run", fake_run)
@@ -375,15 +404,19 @@ def test_cli_dispatch(recorded, tmp_path):
     cases_path = tmp_path / "data" / "cases.jsonl"
 
     assert evals.main([*common, "propose", "a.pdf", "-j", "2", "--backend", "openai"]) == 0
-    files, backend, journal, path, concurrency = recorded["propose"]
+    files, backend, journal, path, concurrency, split = recorded["propose"]
     assert files[0].name == "a.pdf" and files[0].is_absolute()
-    assert (backend, journal, path, concurrency) == ("openai", tmp_path / "j.dat", cases_path, 2)
+    assert (backend, journal, path, concurrency, split) == ("openai", tmp_path / "j.dat", cases_path, 2, "test")
+    evals.main([*common, "propose", "a.pdf", "--split", "dev"])
+    assert recorded["propose"][-1] == "dev"
 
     evals.main([*common, "refresh"])
     assert recorded["refresh"] == (tmp_path / "j.dat", cases_path)
 
     evals.main([*common, "run", "--only", "x"])
-    assert recorded["run"][3:] == ({"confirmed"}, 3, "x")
+    assert recorded["run"][3:] == ({"confirmed"}, 3, "x", None)
+    evals.main([*common, "run", "--split", "test"])
+    assert recorded["run"][-1] == "test"
     evals.main([*common, "run", "--include-proposed"])
     assert recorded["run"][2:4] == (tmp_path / "data" / "runs", {"confirmed", "proposed"})
 

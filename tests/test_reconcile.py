@@ -7,6 +7,8 @@ from ledger_ai.reconcile import reconcile
 def make_invoice(**overrides) -> Invoice:
     fields = dict(
         vendor="Acme",
+        invoice_number=None,
+        date_printed=None,
         currency="USD",
         line_items=[
             LineItem(description="Widget", quantity="2", unit_price="10.00", amount="20.00"),

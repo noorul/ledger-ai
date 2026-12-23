@@ -13,6 +13,11 @@ journal edits don't silently change the gold.
 Cases live in evals/data/cases.jsonl with "status": "proposed" | "confirmed" |
 "skip". Review proposals and flip them to "confirmed" (editing "include" if
 the proposal picked the wrong postings) before trusting the numbers.
+
+Each case also has a "split": "dev" cases are the ones you look at while
+improving prompts and code; "test" cases are held out and only scored, to
+check that improvements carry over to receipts nobody tuned against. Cases
+without a split count as "dev".
 """
 
 import argparse
@@ -34,6 +39,9 @@ from ledger_ai.models import Invoice, to_decimal
 
 DEFAULT_DATA_DIR = os.environ.get("LEDGER_AI_EVAL_DIR", "evals/data")
 CENT = Decimal("0.01")
+# A receipt's date is right if it falls this many days before/after its journal
+# entry: entries are dated when posted or paid, often a day or two after the bill.
+DATE_DAYS_BEFORE, DATE_DAYS_AFTER = 10, 1
 MIN_ITEM_MATCH = 0.5  # share of extracted line items that must appear in a journal entry
 WHATSAPP_DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 
@@ -97,6 +105,7 @@ class CaseScore:
     items_fp: int = 0
     items_fn: int = 0
     reconciled: bool = False
+    date_ok: bool = False  # extracted invoice date is plausible for the journal entry
     seconds: float = 0.0
     error: str | None = None
     detail: str = ""
@@ -104,6 +113,13 @@ class CaseScore:
     @property
     def exact(self) -> bool:
         return self.ok and self.total_ok and self.items_fp == 0 and self.items_fn == 0
+
+
+def date_matches(invoice_date: str | None, journal_date: str) -> bool:
+    if not invoice_date:
+        return False
+    days = (date.fromisoformat(journal_date) - date.fromisoformat(invoice_date)).days
+    return -DATE_DAYS_AFTER <= days <= DATE_DAYS_BEFORE
 
 
 def score_case(case: dict, invoice: Invoice, reconciled: bool, seconds: float) -> CaseScore:
@@ -125,6 +141,9 @@ def score_case(case: dict, invoice: Invoice, reconciled: bool, seconds: float) -
     if missing:
         notes = {Decimal(i["amount"]): i["note"] for i in exp["items"]}
         detail.append("missing items " + ", ".join(f"{m} ({notes.get(m, '')})" for m in missing))
+    date_ok = date_matches(invoice.invoice_date, case["date"])
+    if not date_ok:
+        detail.append(f"date {invoice.invoice_date or 'missing'} (journal {case['date']})")
     return CaseScore(
         id=case["id"],
         ok=True,
@@ -133,6 +152,7 @@ def score_case(case: dict, invoice: Invoice, reconciled: bool, seconds: float) -
         items_fp=len(extra),
         items_fn=len(missing),
         reconciled=reconciled,
+        date_ok=date_ok,
         seconds=round(seconds, 1),
         detail="; ".join(detail),
     )
@@ -151,6 +171,7 @@ def summarize(scores: list[CaseScore]) -> dict:
         "exact": sum(s.exact for s in scores),
         "total_ok": sum(s.total_ok for s in scores),
         "reconciled": sum(s.reconciled for s in scores),
+        "date_ok": sum(s.date_ok for s in scores),
         "item_precision": round(precision, 3),
         "item_recall": round(recall, 3),
         "item_f1": round(2 * precision * recall / (precision + recall), 3) if precision + recall else 0.0,
@@ -204,7 +225,9 @@ def payee_overlap(vendor: str, payee: str) -> float:
     return len(a & b) / len(a) if a else 0.0
 
 
-def best_match(invoice: Invoice, anchor: date, txns: list[Transaction], taken: set[int]):
+def best_match(
+    invoice: Invoice, anchor: date, txns: list[Transaction], taken: set[int], window_days: tuple[int, int] = (5, 60)
+):
     """Find the journal entry for an invoice.
 
     Returns (txn, score, include, by_items). Entries are matched on line-item
@@ -214,8 +237,11 @@ def best_match(invoice: Invoice, anchor: date, txns: list[Transaction], taken: s
     """
     items = [to_decimal(li.amount) for li in invoice.line_items]
     total = to_decimal(invoice.total)
+    before, after = window_days  # days before / after the anchor date to search
     window = [
-        t for t in txns if t.line not in taken and anchor - timedelta(days=5) <= t.date <= anchor + timedelta(days=60)
+        t
+        for t in txns
+        if t.line not in taken and anchor - timedelta(days=before) <= t.date <= anchor + timedelta(days=after)
     ]
 
     best = None
@@ -258,7 +284,9 @@ def best_match(invoice: Invoice, anchor: date, txns: list[Transaction], taken: s
     return None, 0.0, [], False
 
 
-async def propose(files: list[Path], config: BackendConfig, journal: Path, cases_path: Path, concurrency: int) -> None:
+async def propose(
+    files: list[Path], config: BackendConfig, journal: Path, cases_path: Path, concurrency: int, split: str = "test"
+) -> None:
     cases = load_cases(cases_path)
     known = {c["id"] for c in cases}
     taken = {c["journal_line"] for c in cases if c.get("status") != "skip"}
@@ -284,13 +312,13 @@ async def propose(files: list[Path], config: BackendConfig, journal: Path, cases
             print(f"\n✗ {f.name}: extraction failed: {error}")
             continue
         inv = result.invoice
-        anchor = file_date(f)
         if inv.invoice_date:
-            try:
-                anchor = date.fromisoformat(inv.invoice_date)
-            except ValueError:
-                pass
-        txn, score, include, by_items = best_match(inv, anchor, txns, taken)
+            # Journal entries are posted on the bill date or later (statements lag).
+            anchor, window = date.fromisoformat(inv.invoice_date), (5, 60)
+        else:
+            # Files are saved after the bill, sometimes weeks later: look back.
+            anchor, window = file_date(f), (120, 5)
+        txn, score, include, by_items = best_match(inv, anchor, txns, taken, window)
         print(
             f"\n{f.name}\n  extracted: {inv.vendor} {inv.invoice_date} total {inv.total} ({len(inv.line_items)} items)"
         )
@@ -315,6 +343,7 @@ async def propose(files: list[Path], config: BackendConfig, journal: Path, cases
                 "expected": expected_from_postings(txn, include),
                 "match_score": score,
                 "score_items": by_items,
+                "split": split,
                 "comment": "",
             }
         )
@@ -344,13 +373,23 @@ def refresh(journal: Path, cases_path: Path) -> None:
 
 
 async def run(
-    config: BackendConfig, cases_path: Path, runs_dir: Path, statuses: set[str], concurrency: int, only: str | None
+    config: BackendConfig,
+    cases_path: Path,
+    runs_dir: Path,
+    statuses: set[str],
+    concurrency: int,
+    only: str | None,
+    split: str | None = None,
 ) -> Path:
     cases = [
-        c for c in load_cases(cases_path) if c.get("status") in statuses and (not only or re.search(only, c["id"]))
+        c
+        for c in load_cases(cases_path)
+        if c.get("status") in statuses
+        and (not only or re.search(only, c["id"]))
+        and (split is None or c.get("split", "dev") == split)
     ]
     if not cases:
-        sys.exit(f"no cases with status {sorted(statuses)} in {cases_path}")
+        sys.exit(f"no cases with status {sorted(statuses)} and split {split or 'any'} in {cases_path}")
     sem = asyncio.Semaphore(concurrency)
 
     done = 0
@@ -391,9 +430,10 @@ async def run(
     if config.name == "openai" and not config.thinking:
         label += "+nothink"
     now = datetime.now()
-    out = runs_dir / f"{now:%Y%m%d-%H%M%S}-{label}.json"
+    out = runs_dir / f"{now:%Y%m%d-%H%M%S}-{label}{'-' + split if split else ''}.json"
     report = {
         "backend": label,
+        "split": split or "all",
         "created": now.isoformat(timespec="seconds"),
         "summary": summarize(scores),
         "cases": [{**asdict(s), "exact": s.exact, "extracted": inv} for s, inv in outcomes],
@@ -424,7 +464,8 @@ def print_run(label: str, scores: list[CaseScore]) -> None:
     sm = summarize(scores)
     n = sm["cases"]
     print(
-        f"\n  exact {sm['exact']}/{n}   total ok {sm['total_ok']}/{n}   errors {sm['errors']}   "
+        f"\n  exact {sm['exact']}/{n}   total ok {sm['total_ok']}/{n}   date ok {sm['date_ok']}/{n}   "
+        f"errors {sm['errors']}   "
         f"items P {sm['item_precision']:.2f} R {sm['item_recall']:.2f} F1 {sm['item_f1']:.2f}   "
         f"self-reconciled {sm['reconciled']}/{n}   median {sm['median_seconds']}s"
     )
@@ -471,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("propose", help="extract receipts and propose matching journal entries as cases")
     p.add_argument("files", nargs="+", type=Path)
     p.add_argument("-j", "--concurrency", type=int, default=3)
+    p.add_argument("--split", choices=["dev", "test"], default="test", help="split for new cases (default: test)")
     add_backend_args(p)
 
     sub.add_parser("refresh", help="re-snapshot expected values from the journal (after editing include/journal_line)")
@@ -478,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("run", help="score a backend on the cases")
     r.add_argument("--include-proposed", action="store_true", help="also score unreviewed proposals")
     r.add_argument("--only", help="regex on case id")
+    r.add_argument("--split", choices=["dev", "test"], help="score only this split (default: all cases)")
     r.add_argument("-j", "--concurrency", type=int, default=3)
     add_backend_args(r)
 
@@ -495,12 +538,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "propose":
         files = [f.expanduser().resolve() for f in args.files]
-        asyncio.run(propose(files, config_from_args(args), journal(), cases_path, args.concurrency))
+        asyncio.run(propose(files, config_from_args(args), journal(), cases_path, args.concurrency, args.split))
     elif args.command == "refresh":
         refresh(journal(), cases_path)
     elif args.command == "run":
         statuses = {"confirmed", "proposed"} if args.include_proposed else {"confirmed"}
-        asyncio.run(run(config_from_args(args), cases_path, data / "runs", statuses, args.concurrency, args.only))
+        asyncio.run(
+            run(config_from_args(args), cases_path, data / "runs", statuses, args.concurrency, args.only, args.split)
+        )
     elif args.command == "compare":  # pragma: no branch (argparse only accepts the commands above)
         compare(args.runs)
     return 0
