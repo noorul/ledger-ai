@@ -29,7 +29,7 @@ from acp.schema import (
 )
 
 from ledger_ai.ocr import DEFAULT_ENGINE, get_engine
-from ledger_ai.textlayer import document_text
+from ledger_ai.textlayer import document_text, render_scale
 
 IMAGE_TYPES = {
     ".png": "image/png",
@@ -140,7 +140,11 @@ def _data_url(media_type: str, data: bytes) -> str:
 
 
 def document_images(path: Path, scale: float = 2.0) -> list[str]:
-    """The invoice as data-URL images; PDF pages are rendered at 72*scale DPI."""
+    """The invoice as data-URL images.
+
+    PDF pages are rendered at 72*scale DPI or more: enough to keep the full
+    resolution of scanned images on the page (see textlayer.render_scale).
+    """
     suffix = path.suffix.lower()
     if suffix in IMAGE_TYPES:
         return [_data_url(IMAGE_TYPES[suffix], path.read_bytes())]
@@ -152,7 +156,7 @@ def document_images(path: Path, scale: float = 2.0) -> list[str]:
     try:
         for page in pdf:
             buf = io.BytesIO()
-            page.render(scale=scale).to_pil().save(buf, format="PNG")
+            page.render(scale=render_scale(page, scale)).to_pil().save(buf, format="PNG")
             urls.append(_data_url("image/png", buf.getvalue()))
     finally:
         pdf.close()
@@ -183,7 +187,7 @@ class OpenAIConversation:
             )
         elif self._doc_text:
             self.document_hint += (
-                " OCR text of the photo is included below to help you read it. OCR can "
+                " OCR text of the document is included below to help you read it. OCR can "
                 "skip lines and misread digits, so check every value against the image; "
                 "the image is authoritative."
             )

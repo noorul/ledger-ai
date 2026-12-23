@@ -1,7 +1,9 @@
 """Backends, tested with fakes: a fake ACP agent process and a fake HTTP server."""
 
 import asyncio
+import base64
 import functools
+import io
 import json
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -16,6 +18,7 @@ from acp.schema import (
     TextContentBlock,
     ToolCallUpdate,
 )
+from PIL import Image
 
 from ledger_ai import backends
 from ledger_ai.backends import (
@@ -156,6 +159,13 @@ def test_missing_acp_agent(monkeypatch, png):
 def test_image_is_sent_as_is(png):
     [url] = document_images(png)
     assert url.startswith("data:image/png;base64,")
+
+
+def test_scanned_pdf_keeps_its_resolution_for_the_model(scan_pdf):
+    [url] = document_images(scan_pdf)
+    image = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
+    width, height = image.size  # the scan's full resolution, not 266 x 1440 from the page size alone
+    assert width == 604 and height == pytest.approx(3264, rel=0.01)
 
 
 def test_pdf_pages_are_rendered_to_png(text_pdf):

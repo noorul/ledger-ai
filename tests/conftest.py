@@ -72,6 +72,22 @@ def write_pdf(path: Path, lines: list[str] | None) -> Path:
     return path
 
 
+def write_scan_pdf(path: Path, page_pt=(133, 720), image_px=(604, 3264)) -> Path:
+    """A PDF like a phone scan: one large image stretched over a small page, no text layer."""
+    import pypdfium2 as pdfium
+
+    pdf = pdfium.PdfDocument.new()
+    page = pdf.new_page(*page_pt)
+    image = pdfium.PdfImage.new(pdf)
+    image.set_bitmap(pdfium.PdfBitmap.from_pil(Image.new("RGB", image_px, "white")))
+    image.set_matrix(pdfium.PdfMatrix().scale(*page_pt))
+    page.insert_obj(image)
+    page.gen_content()
+    pdf.save(path)
+    pdf.close()
+    return path
+
+
 def write_png(path: Path) -> Path:
     Image.new("RGB", (4, 4), "white").save(path)
     return path
@@ -85,6 +101,11 @@ def text_pdf(tmp_path: Path) -> Path:
 @pytest.fixture
 def blank_pdf(tmp_path: Path) -> Path:
     return write_pdf(tmp_path / "blank.pdf", None)
+
+
+@pytest.fixture
+def scan_pdf(tmp_path: Path) -> Path:
+    return write_scan_pdf(tmp_path / "scan.pdf")
 
 
 @pytest.fixture
