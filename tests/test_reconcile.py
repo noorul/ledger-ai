@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+import pytest
+
 from ledger_ai.models import Charge, Invoice, LineItem
 from ledger_ai.reconcile import reconcile
 
@@ -64,3 +66,34 @@ def test_amounts_with_thousands_separators_parse():
         make_invoice(line_items=items, subtotal="1200.00", discounts=[], taxes=[], fees=[], total="1,200.00")
     )
     assert rec.ok, rec.problems
+
+
+# --- implied round-off to a whole rupee -----------------------------------------------
+
+
+def one_item(amount, total):
+    items = [LineItem(description="Groceries", amount=amount)]
+    return make_invoice(line_items=items, subtotal=None, discounts=[], taxes=[], fees=[], total=total)
+
+
+@pytest.mark.parametrize(("amount", "total", "round_off"), [("2326.18", "2326.00", "-0.18"), ("99.60", "100", "0.40")])
+def test_unprinted_round_off_to_a_whole_rupee_reconciles(amount, total, round_off):
+    rec = reconcile(one_item(amount, total))
+    assert rec.ok, rec.problems
+    assert rec.round_off == Decimal(round_off)
+
+
+@pytest.mark.parametrize(
+    ("amount", "total"),
+    [
+        ("2326.18", "2325.00"),  # off by a rupee or more: a real mismatch
+        ("2326.18", "2326.50"),  # total isn't a whole rupee, so not a rounding
+    ],
+)
+def test_other_gaps_still_fail(amount, total):
+    rec = reconcile(one_item(amount, total))
+    assert not rec.ok and rec.round_off == 0
+
+
+def test_exact_totals_have_no_round_off():
+    assert reconcile(one_item("100.00", "100.00")).round_off == 0

@@ -54,6 +54,12 @@ def test_reconciling_invoice_summary(monkeypatch, capsys):
     assert "OK: reconciles (1 attempt(s))" in out
 
 
+def test_implied_round_off_is_shown(monkeypatch, capsys):
+    fake_extract(monkeypatch, make_invoice(total="29.00"))  # items etc. add up to 28.84
+    assert cli.main(["inv.pdf"]) == 0
+    assert "round off (implied, not printed)" in capsys.readouterr().out
+
+
 def test_mismatch_summary(monkeypatch, capsys):
     fake_extract(monkeypatch, make_invoice(total="30.00", invoice_number="INV-1"))
     assert cli.main(["inv.pdf"]) == 1

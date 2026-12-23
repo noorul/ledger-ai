@@ -9,6 +9,8 @@ from decimal import Decimal
 from ledger_ai.models import Invoice, to_decimal
 
 DEFAULT_TOLERANCE = Decimal("0.01")
+# Shops round the bill to a whole rupee, often without printing a round-off line.
+MAX_IMPLIED_ROUND_OFF = Decimal("1.00")
 
 
 @dataclass
@@ -20,6 +22,7 @@ class Reconciliation:
     fees: Decimal
     computed_total: Decimal
     stated_total: Decimal
+    round_off: Decimal = Decimal("0")  # implied rounding to a whole rupee (stated - computed)
     problems: list[str] = field(default_factory=list)
 
     @property
@@ -57,7 +60,12 @@ def reconcile(invoice: Invoice, tolerance: Decimal = DEFAULT_TOLERANCE) -> Recon
 
     stated_total = to_decimal(invoice.total)
     computed_total = subtotal - discounts + taxes + fees
-    if not close(computed_total, stated_total):
+    round_off = Decimal("0")
+    gap = stated_total - computed_total
+    if not close(computed_total, stated_total) and stated_total == stated_total.to_integral_value():
+        if abs(gap) < MAX_IMPLIED_ROUND_OFF:
+            round_off = gap
+    if not close(computed_total + round_off, stated_total):
         problems.append(
             f"subtotal {subtotal} - discounts {discounts} + taxes {taxes} + fees {fees} "
             f"= {computed_total}, but total is {stated_total} "
@@ -72,5 +80,6 @@ def reconcile(invoice: Invoice, tolerance: Decimal = DEFAULT_TOLERANCE) -> Recon
         fees=fees,
         computed_total=computed_total,
         stated_total=stated_total,
+        round_off=round_off,
         problems=problems,
     )

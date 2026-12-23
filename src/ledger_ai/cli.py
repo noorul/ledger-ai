@@ -82,6 +82,8 @@ def main(argv: list[str] | None = None) -> int:
         for c in charges:
             print(f"  {f'{sign} {label}: {c.label}':<67} {c.amount:>12}")
     print(f"  {'computed total':<67} {rec.computed_total:>12}")
+    if rec.round_off:
+        print(f"  {'round off (implied, not printed)':<67} {rec.round_off:>12}")
     print(f"  {'stated total':<67} {rec.stated_total:>12}")
     if inv.notes:
         print(f"\nnotes: {inv.notes}")
